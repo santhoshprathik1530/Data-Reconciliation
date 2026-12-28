@@ -1,0 +1,54 @@
+# Demo B: Snowflake's own data validation, comparing RECON_SOURCE with RECON_TARGET.
+# Written from the Snowflake docs and not run yet. If scai rejects a field, let CoCo correct it
+# against the current configuration reference and keep the corrected copy here.
+sourcePlatform: snowflake
+targetDatabase: RECON_TARGET
+databaseMappings:
+  RECON_SOURCE: RECON_TARGET
+validationConfiguration:
+  schemaValidation: true
+  metricsValidation: true
+  rowValidation: true
+tables:
+  - fullyQualifiedName: RECON_SOURCE.SALES.REGION
+    columnNamesToPartitionBy:
+      - R_REGIONKEY
+    indexColumnList:
+      - R_REGIONKEY
+  - fullyQualifiedName: RECON_SOURCE.SALES.NATION
+    columnNamesToPartitionBy:
+      - N_NATIONKEY
+    indexColumnList:
+      - N_NATIONKEY
+  - fullyQualifiedName: RECON_SOURCE.SALES.SUPPLIER
+    columnNamesToPartitionBy:
+      - S_SUPPKEY
+    indexColumnList:
+      - S_SUPPKEY
+  - fullyQualifiedName: RECON_SOURCE.SALES.PART
+    columnNamesToPartitionBy:
+      - P_PARTKEY
+    indexColumnList:
+      - P_PARTKEY
+  - fullyQualifiedName: RECON_SOURCE.SALES.PARTSUPP
+    columnNamesToPartitionBy:
+      - PS_PARTKEY
+    indexColumnList:
+      - PS_PARTKEY
+      - PS_SUPPKEY
+  - fullyQualifiedName: RECON_SOURCE.SALES.CUSTOMER
+    columnNamesToPartitionBy:
+      - C_CUSTKEY
+    indexColumnList:
+      - C_CUSTKEY
+  - fullyQualifiedName: RECON_SOURCE.SALES.ORDERS
+    columnNamesToPartitionBy:
+      - O_ORDERKEY
+    indexColumnList:
+      - O_ORDERKEY
+  - fullyQualifiedName: RECON_SOURCE.SALES.LINEITEM
+    columnNamesToPartitionBy:
+      - L_ORDERKEY
+    indexColumnList:
+      - L_ORDERKEY
+      - L_LINENUMBER

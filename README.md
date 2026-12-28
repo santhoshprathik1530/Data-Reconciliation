@@ -15,8 +15,11 @@ role for every step: the app runs with that role alone, not with your secondary 
 
 1. **Create the dummy data.** Run all of `sql/01_setup_demo_data.sql`. It ends by listing the planted mistakes.
 2. **Deploy the app.** Follow the three steps in `sql/02_deploy_app.sql`.
-3. **Use it.** Open `DATA_RECONCILIATION` under Streamlit in Snowsight, click **Find tables and suggest keys**,
-   then **Run comparison**, then open **Results**.
+3. **Use it.** Open `DATA_RECONCILIATION` under Streamlit in Snowsight and click **Compare**. You see:
+   - **The whole database:** whether it matches, and the status of every table.
+   - **One table:** click its name to see each check and whether it passed.
+   - **Side by side:** source and target rows lined up, showing only differences or all rows.
+4. **Check it (optional).** `sql/03_check_demo_result.sql` confirms that every planted mistake was found.
 
 `sql/99_cleanup.sql` removes everything.
 
@@ -48,8 +51,10 @@ Things to know:
 - **Repeated keys** are paired in a fixed order. If the repeated rows also differ from each other, a row can be
   paired with the wrong copy and shown as changed.
 - **Different types** (number and text, for example) are compared as text.
-- **Client data is copied.** Up to 200 examples per issue, plus column minimums and maximums, are stored in
-  `RECON_APP.RESULTS`. Anyone who can open the app sees data with the app owner's access.
+- **The side-by-side view reads the live tables**, up to 1,000 rows at a time. If the tables changed after the
+  comparison, it can disagree with the saved checks.
+- **Client data is visible in the app.** Anyone who can open it sees rows with the app owner's access. It saves
+  counts, totals and each column's lowest and highest values in `RECON_APP.RESULTS`, but no rows.
 
 ## Tests
 

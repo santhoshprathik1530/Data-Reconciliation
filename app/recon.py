@@ -6,9 +6,10 @@ a list of dicts, so the engine does not depend on Streamlit.
 import json
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 RESULTS = "RECON_APP.RESULTS"
-SAMPLE_ROWS = 200  # examples kept per issue or column; counts are always complete
+VIEW_ROWS = 1000  # most rows loaded at once in the side-by-side view
 
 FAMILIES = {
     "numeric": {"NUMBER", "DECIMAL", "NUMERIC", "INT", "INTEGER", "BIGINT", "FLOAT", "DOUBLE", "REAL", "DECFLOAT"},
@@ -30,9 +31,8 @@ DDL = [
         CHANGED_ROWS NUMBER, SOURCE_NULLS NUMBER, TARGET_NULLS NUMBER, SOURCE_DISTINCT NUMBER, TARGET_DISTINCT NUMBER,
         SOURCE_MIN VARCHAR, TARGET_MIN VARCHAR, SOURCE_MAX VARCHAR, TARGET_MAX VARCHAR,
         SOURCE_SUM VARCHAR, TARGET_SUM VARCHAR)""",
-    """ROW_ISSUES (RUN_ID VARCHAR, SCHEMA_NAME VARCHAR, TABLE_NAME VARCHAR, ISSUE VARCHAR, ROW_KEY VARCHAR)""",
-    """CELL_DIFFS (RUN_ID VARCHAR, SCHEMA_NAME VARCHAR, TABLE_NAME VARCHAR, COLUMN_NAME VARCHAR, ROW_KEY VARCHAR,
-        SOURCE_VALUE VARCHAR, TARGET_VALUE VARCHAR)""",
+    """CHECKS (RUN_ID VARCHAR, SCHEMA_NAME VARCHAR, TABLE_NAME VARCHAR, SEQ NUMBER, CHECK_NAME VARCHAR,
+        STATUS VARCHAR, DETAIL VARCHAR)""",
 ]
 
 
@@ -181,16 +181,93 @@ def compare_expr(col, info, other, rules):
     return expr
 
 
+def shared_columns(src_table, src_cols, tgt_cols, rules):
+    """The columns to compare, and the names of those the user chose to ignore."""
+    by_upper = {c.upper(): c for c in tgt_cols}
+    cols, ignored = [], []
+    for c, info in src_cols.items():
+        rule = rules["columns"].get(f"{src_table[1]}.{c}".upper())
+        t = by_upper.get(c.upper())
+        if rule == "ignore":
+            ignored.append(c)
+        elif t is not None:
+            other = tgt_cols[t]
+            cols.append({"name": c, "t_name": t, "s": compare_expr(c, info, other, rules),
+                         "t": compare_expr(t, other, info, rules), "fam": family(info["type"]),
+                         "same": family(info["type"]) == family(other["type"]), "tol": rule or 0})
+    return cols, ignored
+
+
+def key_positions(cols, key):
+    by_name = {c["name"].upper(): i for i, c in enumerate(cols)}
+    unknown = [k for k in key if k.upper() not in by_name]
+    if unknown:
+        raise ValueError(f"Key column not found on both sides, or ignored: {', '.join(unknown)}")
+    return [by_name[k.upper()] for k in key]
+
+
+def aligned_rows(s_name, t_name, cols, kidx, s_filter="", t_filter=""):
+    """CTEs ending in C: one line per source/target row pair, with an ISSUE and a flag per differing column.
+
+    Repeated keys are numbered 1, 2, 3... on each side and paired in that order, so a copy
+    loaded twice shows up as one duplicate instead of multiplying the join.
+    """
+    def side(name, table, where):
+        keys = ", ".join(cols[i][name] for i in kidx)
+        picks = ", ".join(f"{c[name]} AS E{i}, {ident(c['name'] if name == 's' else c['t_name'])} AS R{i}"
+                          for i, c in enumerate(cols))
+        return (f"SELECT {picks}, ROW_NUMBER() OVER (PARTITION BY {keys} "
+                f"ORDER BY HASH({', '.join(c[name] for c in cols)})) AS RN FROM {table} {where}")
+
+    on = ["s.RN = t.RN"]
+    for i in kidx:  # empty keys must pair with empty keys
+        numeric = cols[i]["fam"] == "numeric" and cols[i]["same"]
+        a, b = (f"NVL({x}.E{i}, 0)" if numeric else f"NVL(TO_VARCHAR({x}.E{i}), '')" for x in "st")
+        on += [f"{a} = {b}", f"(s.E{i} IS NULL) = (t.E{i} IS NULL)"]
+
+    def differs(i, c):
+        unequal = f"s.E{i} <> t.E{i}"
+        if c["tol"] and c["fam"] == "numeric" and c["same"]:
+            unequal = f"ABS(s.E{i} - t.E{i}) > {c['tol']}"
+        return f"COALESCE({unequal}, (s.E{i} IS NULL) <> (t.E{i} IS NULL))"
+
+    n = range(len(cols))
+    flags = ", ".join(f"s.RN IS NOT NULL AND t.RN IS NOT NULL AND {differs(i, cols[i])} AS X{i}" for i in n)
+    values = ", ".join(f"TO_VARCHAR(s.R{i}) AS S{i}, TO_VARCHAR(t.R{i}) AS T{i}" for i in n)
+    order = ", ".join(f"COALESCE(s.E{i}, t.E{i}) AS K{p}" for p, i in enumerate(kidx))
+    return f"""WITH s AS ({side('s', s_name, s_filter)}), t AS ({side('t', t_name, t_filter)}),
+        j AS (SELECT s.RN AS S_RN, t.RN AS T_RN, {order}, {values}, {flags}
+              FROM s FULL OUTER JOIN t ON {' AND '.join(on)}),
+        c AS (SELECT CASE WHEN T_RN IS NULL AND S_RN > 1 THEN 'DUPLICATE_IN_SOURCE'
+                          WHEN T_RN IS NULL THEN 'MISSING_IN_TARGET'
+                          WHEN S_RN IS NULL AND T_RN > 1 THEN 'DUPLICATE_IN_TARGET'
+                          WHEN S_RN IS NULL THEN 'EXTRA_IN_TARGET'
+                          WHEN {' OR '.join(f'X{i}' for i in n)} THEN 'CHANGED' ELSE 'MATCH' END AS ISSUE, j.*
+              FROM j)"""
+
+
+def same_value(a, b):
+    if a is None or b is None or a == b:
+        return a == b
+    try:
+        return Decimal(str(a)) == Decimal(str(b))  # 5.0 and 5.00 are the same total
+    except InvalidOperation:
+        return False
+
+
+def names(items, limit=4):
+    items = list(items)
+    more = len(items) - limit
+    return ", ".join(items[:limit]) + (f" and {more} more" if more > 0 else "")
+
+
 def compare_table(run, run_id, src_db, tgt_db, src_table, tgt_table, src_cols, tgt_cols, key, rules):
-    """Runs all checks on one pair of tables, stores details and returns the TABLE_RESULTS row."""
+    """Runs every check on one pair of tables. Stores the details; returns the TABLE_RESULTS row and the checks."""
     s_name, t_name = fqn(src_db, *src_table), fqn(tgt_db, *tgt_table)
     where = {"RUN_ID": run_id, "SCHEMA_NAME": src_table[0], "TABLE_NAME": src_table[1]}
-    ids = ", ".join(lit(v) for v in where.values())
-    by_upper = {c.upper(): c for c in tgt_cols}
-    column_rules = {c.upper(): rules["columns"].get(f"{src_table[1]}.{c}".upper()) for c in src_cols}
-    ignored = {c for c, r in column_rules.items() if r == "ignore"}
 
-    # 1. Schema
+    # 1. Structure
+    by_upper = {c.upper(): c for c in tgt_cols}
     issues = []
     for c, info in src_cols.items():
         t = by_upper.get(c.upper())
@@ -204,18 +281,12 @@ def compare_table(run, run_id, src_db, tgt_db, src_table, tgt_table, src_cols, t
     insert(run, "SCHEMA_ISSUES", [
         dict(where, COLUMN_NAME=c, ISSUE=i, SOURCE_TYPE=s, TARGET_TYPE=t) for c, i, s, t in issues])
 
-    cols = []
-    for c, info in src_cols.items():
-        t = by_upper.get(c.upper())
-        if t is not None and c.upper() not in ignored:
-            cols.append({"name": c, "t_name": t, "s": compare_expr(c, info, tgt_cols[t], rules),
-                         "t": compare_expr(t, tgt_cols[t], info, rules), "fam": family(info["type"]),
-                         "same": family(info["type"]) == family(tgt_cols[t]["type"]),
-                         "tol": column_rules[c.upper()] or 0})
+    cols, ignored = shared_columns(src_table, src_cols, tgt_cols, rules)
     if not cols:
         raise ValueError("The two tables have no columns in common to compare")
+    kidx = key_positions(cols, key) if key else None
 
-    # 2. Row counts, whole-table fingerprint and column metrics: one scan per side
+    # 2. Row counts, whole-table fingerprint and column totals: one scan per side
     def profile(side, table):
         parts = ["COUNT(*) AS N", f"HASH_AGG({', '.join(c[side] for c in cols)}) AS FP"]
         for i, c in enumerate(cols):
@@ -229,6 +300,7 @@ def compare_table(run, run_id, src_db, tgt_db, src_table, tgt_table, src_cols, t
         return run(f"SELECT {', '.join(parts)} FROM {table}")[0]
 
     sp, tp = profile("s", s_name), profile("t", t_name)
+    identical = sp["N"] == tp["N"] and sp["FP"] == tp["FP"]
     metrics = [dict(where, COLUMN_NAME=c["name"], CHANGED_ROWS=0,
                     SOURCE_NULLS=sp["N"] - sp[f"C{i}"], TARGET_NULLS=tp["N"] - tp[f"C{i}"],
                     SOURCE_DISTINCT=sp.get(f"D{i}"), TARGET_DISTINCT=tp.get(f"D{i}"),
@@ -240,105 +312,89 @@ def compare_table(run, run_id, src_db, tgt_db, src_table, tgt_table, src_cols, t
                   DUPLICATES_IN_SOURCE=0, DUPLICATES_IN_TARGET=0, SCHEMA_ISSUES=len(issues), NOTE=None)
 
     # 3. Rows and cells, only when the cheap checks show a difference
-    notes = []
-    if sp["N"] != tp["N"] or sp["FP"] != tp["FP"]:
-        if key:
-            _compare_by_key(run, run_id, ids, s_name, t_name, cols, key, result, metrics, notes)
-        else:
-            _compare_without_key(run, s_name, t_name, cols, result, notes)
-            for m in metrics:
-                m["CHANGED_ROWS"] = None  # unknown, not zero
-    if ignored:
-        notes.append("Ignored columns: " + ", ".join(sorted(ignored)))
-    row_problems = sum(result[k] for k in ("MISSING_ROWS", "EXTRA_ROWS", "CHANGED_ROWS",
-                                           "DUPLICATES_IN_SOURCE", "DUPLICATES_IN_TARGET"))
-    if row_problems:
-        result["STATUS"] = "DIFFERENT"
-    elif issues:
-        result["STATUS"] = "SCHEMA_ONLY"
-    result["NOTE"] = ". ".join(notes) or None
+    if not identical and key:
+        _compare_by_key(run, s_name, t_name, cols, kidx, result, metrics)
+    elif not identical:
+        _compare_without_key(run, s_name, t_name, cols, result)
+        for m in metrics:
+            m["CHANGED_ROWS"] = None  # unknown, not zero
     insert(run, "COLUMN_RESULTS", metrics)
-    return result
+    row_problems = sum(result[k] for k in ROW_PROBLEMS)
+    result["STATUS"] = "DIFFERENT" if row_problems else "SCHEMA_ONLY" if issues else "MATCH"
+
+    # 4. The list of checks shown to the user. Something fails here exactly when the table is not a match.
+    checks = [("Table exists on both sides", "PASS", f"{len(cols) + len(ignored)} shared columns")]
+
+    def check(name, failed, bad, good):
+        checks.append((name, "FAIL" if failed else "PASS", bad if failed else good))
+
+    gone = [c for c, i, _, _ in issues if i == "MISSING_COLUMN"]
+    added = [c for c, i, _, _ in issues if i == "EXTRA_COLUMN"]
+    check("Same columns", gone or added,
+          "; ".join([f"Missing in target: {names(gone)}"] * bool(gone) + [f"Only in target: {names(added)}"] * bool(added)),
+          "Every column is on both sides")
+    typed = [f"{c}: {s} became {t}" for c, i, s, t in issues if s and t]
+    check("Same data types", typed, names(typed), "Every shared column has the same type")
+    check("Same row count", sp["N"] != tp["N"], f"{sp['N']:,} in source, {tp['N']:,} in target "
+          f"({tp['N'] - sp['N']:+,})", f"{sp['N']:,} rows on both sides")
+    differing = [m["COLUMN_NAME"] for m in metrics if not all(
+        same_value(m[f"SOURCE_{k}"], m[f"TARGET_{k}"]) for k in ("NULLS", "DISTINCT", "MIN", "MAX", "SUM"))]
+    check("Same column totals", row_problems and differing, f"Different in {names(differing)}",
+          "Empty values, distinct values, lowest, highest and sum all agree" if not differing or identical
+          else "Any differences are within the rules you set")
+    if key:
+        bad = []
+        for label, side, table in (("source", "s", s_name), ("target", "t", t_name)):
+            exprs = [cols[i][side] for i in kidx]
+            k = run(f"SELECT COUNT(*) AS N, COUNT_IF({' OR '.join(e + ' IS NULL' for e in exprs)}) AS EMPTY, "
+                    f"COUNT(DISTINCT {', '.join(exprs)}) AS D FROM {table}")[0]
+            empty, repeats = k["EMPTY"] or 0, k["N"] - (k["EMPTY"] or 0) - k["D"]
+            bad += [f"{repeats:,} repeated in {label}"] * bool(repeats) + [f"{empty:,} empty in {label}"] * bool(empty)
+        checks.append(("Key identifies each row", "WARN" if bad else "PASS",
+                       f"{', '.join(key)}: " + (", ".join(bad) if bad else "unique and never empty")))
+    else:
+        checks.append(("Key identifies each row", "WARN", "No key was set, so changed rows can't be paired up"))
+    same = "Both tables have an identical fingerprint" if identical else "Every source row was found"
+    check("No missing rows", result["MISSING_ROWS"], f"{result['MISSING_ROWS']:,} source rows are not in the target"
+          + ("" if key else " in the same form"), same)
+    check("No extra rows", result["EXTRA_ROWS"], f"{result['EXTRA_ROWS']:,} target rows are not in the source"
+          + ("" if key else " in the same form"), same if identical else "Every target row was found")
+    if key or identical:
+        dup_s, dup_t = result["DUPLICATES_IN_SOURCE"], result["DUPLICATES_IN_TARGET"]
+        check("No added or lost copies", dup_s or dup_t,
+              "; ".join([f"{dup_t:,} extra copies in the target"] * bool(dup_t)
+                        + [f"{dup_s:,} copies in the source were not carried over"] * bool(dup_s)),
+              same if identical else "Each row appears equally often on both sides")
+        changed = [f"{m['COLUMN_NAME']} ({m['CHANGED_ROWS']:,})" for m in metrics if m["CHANGED_ROWS"]]
+        note = f". Ignored: {names(ignored)}" if ignored else ""
+        check("Same values in every column", changed,
+              f"{result['CHANGED_ROWS']:,} rows changed. By column: {names(changed)}{note}",
+              (same if identical else "Rows found on both sides have the same values") + note)
+    else:
+        for name in ("No added or lost copies", "Same values in every column"):
+            checks.append((name, "SKIPPED", "Needs a key. Changed rows are counted as missing plus extra"))
+    return result, checks
 
 
-def _compare_by_key(run, run_id, ids, s_name, t_name, cols, key, result, metrics, notes):
-    by_name = {c["name"].upper(): i for i, c in enumerate(cols)}
-    unknown = [k for k in key if k.upper() not in by_name]
-    if unknown:
-        raise ValueError(f"Key column not found on both sides, or ignored: {', '.join(unknown)}")
-    kidx = [by_name[k.upper()] for k in key]
-
-    def nulls(side, table):
-        return run(f"SELECT COUNT_IF({' OR '.join(f'{cols[i][side]} IS NULL' for i in kidx)}) AS N FROM {table}")[0]["N"]
-
-    has_nulls = nulls("s", s_name) + nulls("t", t_name) > 0
-    if has_nulls:
-        notes.append("Some key values are empty, so check that this is the right key")
-
-    # Repeated keys are numbered 1, 2, 3... on each side and paired in that order, so a copy
-    # loaded twice shows up as one duplicate instead of multiplying the join.
-    def side_sql(side, table):
-        keys = [cols[i][side] for i in kidx]
-        picks = [f"{c[side]} AS E{i}, {ident(c['name'] if side == 's' else c['t_name'])} AS R{i}"
-                 for i, c in enumerate(cols)]
-        return (f"SELECT {', '.join(picks)}, ROW_NUMBER() OVER (PARTITION BY {', '.join(keys)} "
-                f"ORDER BY HASH({', '.join(c[side] for c in cols)})) AS RN FROM {table}")
-
-    on = ["s.RN = t.RN"]
-    for i in kidx:
-        if has_nulls:
-            on += [f"NVL(TO_VARCHAR(s.E{i}), '') = NVL(TO_VARCHAR(t.E{i}), '')", f"(s.E{i} IS NULL) = (t.E{i} IS NULL)"]
-        else:
-            on.append(f"s.E{i} = t.E{i}")
-
-    def differs(i, c):
-        unequal = f"s.E{i} <> t.E{i}"
-        if c["tol"] and c["fam"] == "numeric" and c["same"]:
-            unequal = f"ABS(s.E{i} - t.E{i}) > {c['tol']}"
-        return f"COALESCE({unequal}, (s.E{i} IS NULL) <> (t.E{i} IS NULL))"
-
-    row_key = " || ', ' || ".join(
-        f"{lit(cols[i]['name'] + '=')} || COALESCE(TO_VARCHAR(s.R{i}), TO_VARCHAR(t.R{i}), 'NULL')" for i in kidx)
-    flags = ", ".join(f"s.RN IS NOT NULL AND t.RN IS NOT NULL AND {differs(i, c)} AS X{i}" for i, c in enumerate(cols))
-    values = ", ".join(f"TO_VARCHAR(s.R{i}) AS S{i}, TO_VARCHAR(t.R{i}) AS T{i}" for i in range(len(cols)))
-    any_flag = " OR ".join(f"X{i}" for i in range(len(cols)))
-    work = f"{RESULTS}.WORK_{uuid.uuid4().hex.upper()}"
-    try:
-        run(f"""CREATE TRANSIENT TABLE {work} AS
-            WITH s AS ({side_sql('s', s_name)}), t AS ({side_sql('t', t_name)}),
-            j AS (SELECT s.RN AS S_RN, t.RN AS T_RN, {row_key} AS ROW_KEY, {values}, {flags}
-                  FROM s FULL OUTER JOIN t ON {' AND '.join(on)}),
-            c AS (SELECT CASE WHEN T_RN IS NULL AND S_RN > 1 THEN 'DUPLICATE_IN_SOURCE'
-                              WHEN T_RN IS NULL THEN 'MISSING_IN_TARGET'
-                              WHEN S_RN IS NULL AND T_RN > 1 THEN 'DUPLICATE_IN_TARGET'
-                              WHEN S_RN IS NULL THEN 'EXTRA_IN_TARGET'
-                              WHEN {any_flag} THEN 'CHANGED' ELSE 'MATCH' END AS ISSUE, j.* FROM j)
-            SELECT * FROM c WHERE ISSUE <> 'MATCH'""")
-        counts = {r["ISSUE"]: r["N"] for r in run(f"SELECT ISSUE, COUNT(*) AS N FROM {work} GROUP BY ISSUE")}
-        result.update(MISSING_ROWS=counts.get("MISSING_IN_TARGET", 0), EXTRA_ROWS=counts.get("EXTRA_IN_TARGET", 0),
-                      CHANGED_ROWS=counts.get("CHANGED", 0), DUPLICATES_IN_SOURCE=counts.get("DUPLICATE_IN_SOURCE", 0),
-                      DUPLICATES_IN_TARGET=counts.get("DUPLICATE_IN_TARGET", 0))
-        result["MATCHED_ROWS"] = (result["SOURCE_ROWS"] - result["MISSING_ROWS"] - result["CHANGED_ROWS"]
-                                  - result["DUPLICATES_IN_SOURCE"])
-        if not counts:
-            notes.append("Not identical, but every row matches under the rules you set")
-            return
-        if result["DUPLICATES_IN_SOURCE"] or result["DUPLICATES_IN_TARGET"]:
-            notes.append("The key repeats in at least one side")
-        run(f"""INSERT INTO {RESULTS}.ROW_ISSUES SELECT {ids}, ISSUE, ROW_KEY FROM {work}
-            WHERE ISSUE <> 'CHANGED'
-            QUALIFY ROW_NUMBER() OVER (PARTITION BY ISSUE ORDER BY ROW_KEY) <= {SAMPLE_ROWS}""")
-        changed = run("SELECT " + ", ".join(f"COUNT_IF(X{i}) AS N{i}" for i in range(len(cols))) + f" FROM {work}")[0]
-        for i, c in enumerate(cols):
-            metrics[i]["CHANGED_ROWS"] = changed[f"N{i}"]
-            if changed[f"N{i}"]:
-                run(f"""INSERT INTO {RESULTS}.CELL_DIFFS SELECT {ids}, {lit(c['name'])}, ROW_KEY, S{i}, T{i}
-                    FROM {work} WHERE X{i} ORDER BY ROW_KEY LIMIT {SAMPLE_ROWS}""")
-    finally:
-        run(f"DROP TABLE IF EXISTS {work}")
+ROW_PROBLEMS = ("MISSING_ROWS", "EXTRA_ROWS", "CHANGED_ROWS", "DUPLICATES_IN_SOURCE", "DUPLICATES_IN_TARGET")
 
 
-def _compare_without_key(run, s_name, t_name, cols, result, notes):
+def _compare_by_key(run, s_name, t_name, cols, kidx, result, metrics):
+    flags = ", ".join(f"COUNT_IF(X{i}) AS N{i}" for i in range(len(cols)))
+    rows = {r["ISSUE"]: r for r in run(f"""{aligned_rows(s_name, t_name, cols, kidx)}
+        SELECT ISSUE, COUNT(*) AS N, {flags} FROM c WHERE ISSUE <> 'MATCH' GROUP BY ISSUE""")}
+    count = {issue: r["N"] for issue, r in rows.items()}
+    result.update(MISSING_ROWS=count.get("MISSING_IN_TARGET", 0), EXTRA_ROWS=count.get("EXTRA_IN_TARGET", 0),
+                  CHANGED_ROWS=count.get("CHANGED", 0), DUPLICATES_IN_SOURCE=count.get("DUPLICATE_IN_SOURCE", 0),
+                  DUPLICATES_IN_TARGET=count.get("DUPLICATE_IN_TARGET", 0))
+    result["MATCHED_ROWS"] = (result["SOURCE_ROWS"] - result["MISSING_ROWS"] - result["CHANGED_ROWS"]
+                              - result["DUPLICATES_IN_SOURCE"])
+    if "CHANGED" in rows:
+        for i, m in enumerate(metrics):
+            m["CHANGED_ROWS"] = rows["CHANGED"][f"N{i}"]
+
+
+def _compare_without_key(run, s_name, t_name, cols, result):
     """Without a key we can count rows that have no identical twin, but not say which column changed."""
     def hashed(side, table):
         return f"SELECT HASH({', '.join(c[side] for c in cols)}) AS H, COUNT(*) AS N FROM {table} GROUP BY 1"
@@ -349,7 +405,37 @@ def _compare_without_key(run, s_name, t_name, cols, result, notes):
         FROM s FULL OUTER JOIN t ON s.H = t.H""")[0]
     result.update(MISSING_ROWS=int(r["MISSING"]), EXTRA_ROWS=int(r["EXTRA"]),
                   MATCHED_ROWS=result["SOURCE_ROWS"] - int(r["MISSING"]))
-    notes.append("No key, so a changed row counts as one missing plus one extra, and tolerances don't apply")
+
+
+# ---------- Side-by-side view ----------
+def side_by_side(run, src_db, tgt_db, src_table, tgt_table, cols, key, only_differences,
+                 source_rows, target_rows, issue=None, column=None, find=None):
+    """Up to VIEW_ROWS lined-up rows in key order, read live from both tables."""
+    s_name, t_name, kidx = fqn(src_db, *src_table), fqn(tgt_db, *tgt_table), key_positions(cols, key)
+    filters = {}
+    for side in "st":
+        conditions = []
+        if find:
+            conditions.append("(" + " OR ".join(f"TO_VARCHAR({cols[i][side]}) = {lit(find)}" for i in kidx) + ")")
+        elif not only_differences:
+            # Only the first rows are shown, so don't join two huge tables to get them.
+            for other, table, rows in (("s", s_name, source_rows), ("t", t_name, target_rows)):
+                if rows > VIEW_ROWS:
+                    first = cols[kidx[0]]
+                    conditions.append(f"{first[side]} <= (SELECT MAX(B) FROM (SELECT {first[other]} AS B FROM {table} "
+                                      f"ORDER BY 1 LIMIT {VIEW_ROWS}))")
+        filters[side] = "WHERE " + " AND ".join(conditions) if conditions else ""
+    keep = []
+    if only_differences:
+        keep.append("ISSUE <> 'MATCH'")
+    if issue:
+        keep.append(f"ISSUE = {lit(issue)}")
+    if column:
+        keep.append(f"X{next(i for i, c in enumerate(cols) if c['name'] == column)}")
+    order = ", ".join(f"K{p}" for p in range(len(kidx)))
+    return run(f"""{aligned_rows(s_name, t_name, cols, kidx, filters['s'], filters['t'])}
+        SELECT * FROM c {'WHERE ' + ' AND '.join(keep) if keep else ''}
+        ORDER BY {order}, COALESCE(S_RN, T_RN) LIMIT {VIEW_ROWS}""")
 
 
 # ---------- Comparing a whole database ----------
@@ -372,14 +458,20 @@ def run_comparison(run, src_db, tgt_db, src_schema, tgt_schema, plan, src_cat, t
                 rows = run(f"SELECT COUNT(*) AS N FROM {fqn(src_db, *s)}")[0]["N"]
                 result = dict(blank, STATUS="MISSING_TABLE", SOURCE_ROWS=rows, MISSING_ROWS=rows,
                               NOTE="Not found in the target")
+                checks = [("Table exists on both sides", "FAIL", f"Not found in the target. {rows:,} source rows affected")]
             elif s is None:
                 rows = run(f"SELECT COUNT(*) AS N FROM {fqn(tgt_db, *t)}")[0]["N"]
                 result = dict(blank, STATUS="EXTRA_TABLE", TARGET_ROWS=rows, EXTRA_ROWS=rows,
                               NOTE="Only exists in the target")
+                checks = [("Table exists on both sides", "FAIL", f"Only found in the target, with {rows:,} rows")]
             else:
-                result = compare_table(run, run_id, src_db, tgt_db, s, t, src_cat[s], tgt_cat[t], key, rules)
+                result, checks = compare_table(run, run_id, src_db, tgt_db, s, t, src_cat[s], tgt_cat[t], key, rules)
         except Exception as e:  # one unreadable table must not stop the others, and must never look like a pass
             result = dict(blank, NOTE=f"Could not be checked: {str(e)[:900]}")
+            checks = [("Table could be read and compared", "FAIL", str(e)[:900])]
+        insert(run, "CHECKS", [{"RUN_ID": run_id, "SCHEMA_NAME": schema, "TABLE_NAME": table, "SEQ": i,
+                                "CHECK_NAME": c, "STATUS": status, "DETAIL": detail}
+                               for i, (c, status, detail) in enumerate(checks)])
         insert(run, "TABLE_RESULTS", [result])
     run(f"UPDATE {RESULTS}.RUNS SET STATUS = 'DONE', FINISHED_AT = SYSDATE() WHERE RUN_ID = {lit(run_id)}")
     return run_id
@@ -392,29 +484,3 @@ def fetch(run, table, run_id, schema=None, table_name=None):
         where += f" AND SCHEMA_NAME = {lit(schema)} AND TABLE_NAME = {lit(table_name)}"
     return run(f"SELECT * FROM {RESULTS}.{table} WHERE {where}")
 
-
-def score(run, run_id):
-    """Compares a demo run with RECON_APP.DEMO.ANSWER_KEY."""
-    key = run("SELECT * FROM RECON_APP.DEMO.ANSWER_KEY ORDER BY TABLE_NAME, COLUMN_NAME")
-    tables = {r["TABLE_NAME"]: r for r in fetch(run, "TABLE_RESULTS", run_id)}
-    columns = {(r["TABLE_NAME"], r["COLUMN_NAME"]): r["CHANGED_ROWS"] for r in fetch(run, "COLUMN_RESULTS", run_id)}
-    schema = {(r["TABLE_NAME"], r["COLUMN_NAME"], r["ISSUE"]) for r in fetch(run, "SCHEMA_ISSUES", run_id)}
-    out = []
-    for k in key:
-        t, issue = tables.get(k["TABLE_NAME"]), k["ISSUE"]
-        if t is None:
-            found = None
-        elif issue == "MATCH":
-            found = 0 if t["STATUS"] == "MATCH" else None
-        elif issue == "MISSING_TABLE":
-            found = t["MISSING_ROWS"] if t["STATUS"] == "MISSING_TABLE" else None
-        elif issue == "CHANGED_VALUE":
-            found = columns.get((k["TABLE_NAME"], k["COLUMN_NAME"]))
-        elif issue == "TYPE_CHANGED":
-            found = int((k["TABLE_NAME"], k["COLUMN_NAME"], issue) in schema)
-        else:
-            found = t[{"MISSING_ROWS": "MISSING_ROWS", "DUPLICATE_ROWS": "DUPLICATES_IN_TARGET"}[issue]]
-        out.append({"TABLE": k["TABLE_NAME"], "PLANTED MISTAKE": k["PLANTED_MISTAKE"], "COLUMN": k["COLUMN_NAME"],
-                    "EXPECTED": k["EXPECTED_COUNT"], "FOUND": found,
-                    "RESULT": "Correct" if found == k["EXPECTED_COUNT"] else "WRONG"})
-    return out

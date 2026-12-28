@@ -37,6 +37,11 @@ ROWS = {
 }
 
 
+def statements(path):
+    script = re.sub(r"--.*", "", path.read_text())
+    return [s for s in script.split(";") if s.strip()]
+
+
 def emulate_hash_agg(sql):
     """fakesnow has no HASH_AGG, so use another order-independent fingerprint. Test-only."""
     while "HASH_AGG(" in sql:
@@ -62,8 +67,6 @@ def run():
         for t, cols in COLUMNS.items():
             run(f"CREATE TABLE SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.{t} ({cols})")
             run(f"INSERT INTO SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.{t} VALUES {', '.join(ROWS[t])}")
-        script = re.sub(r"--.*", "", (ROOT / "sql/01_setup_demo_data.sql").read_text())
-        for statement in script.split(";"):
-            if statement.strip():
-                run(statement)
+        for statement in statements(ROOT / "sql/01_setup_demo_data.sql"):
+            run(statement)
         yield run
